@@ -56,6 +56,16 @@ from .common import (
 from .coverart import CommonCoverArtTests
 
 
+LANG_DESC_TAGS = {'COMM': 'comment', 'USLT': 'lyrics', 'SYLT': 'syncedlyrics'}
+
+
+def lang_desc_frame(frame_id, lang, desc, text):
+    if frame_id == 'SYLT':
+        return mutagen.id3.SYLT(lang=lang, desc=desc, format=2, type=1, text=[(text, 0)])
+    frame_class = getattr(mutagen.id3, frame_id)
+    return frame_class(lang=lang, desc=desc, text=text)
+
+
 # prevent unittest to run tests in those classes
 class CommonId3Tests:
     class Id3TestCase(CommonTests.TagFormatsTestCase):
@@ -220,6 +230,117 @@ class CommonId3Tests:
             self.assertIn('comment', new_metadata)
             self.assertNotIn('comment::bar', new_metadata)
             self.assertNotIn('comment:XXX:withlang', new_metadata)
+
+        def _save_raw_lang_desc_frames(self, *frames):
+            # Subtests share the test file, start each case with only these frames
+            raw_metadata = load_raw(self.filename)
+            if raw_metadata.tags is not None:
+                for frame_id in ('COMM', 'USLT', 'SYLT'):
+                    raw_metadata.tags.delall(frame_id)
+                raw_metadata.save()
+            tags = mutagen.id3.ID3Tags()
+            for frame in frames:
+                tags.add(frame)
+            save_raw(self.filename, tags)
+
+        def _load_lang_desc_names(self, frame_id):
+            # Only the tag of this frame, some formats keep a comment outside ID3 too (WAV RIFF INFO)
+            loaded_metadata = load_metadata(self.format_registry, self.filename)
+            return [name for name in loaded_metadata if name.split(':')[0] == LANG_DESC_TAGS[frame_id]]
+
+        @skipUnlessTestfile
+        @subtest_cases(
+            "frame_id,lang,desc",
+            {
+                'comment in a language': ('COMM', 'spa', ''),
+                'comment in the default language with description': ('COMM', 'eng', 'bar'),
+                'comment in an upper case language': ('COMM', 'SPA', ''),
+                'comment in the upper case default language': ('COMM', 'ENG', ''),
+                'comment in the upper case default language with description': ('COMM', 'ENG', 'MusicMatch_Preference'),
+                'lyrics in the upper case unknown language': ('USLT', 'XXX', ''),
+                'lyrics in the upper case unknown language with description': ('USLT', 'XXX', 'bar'),
+                'synced lyrics in the upper case unknown language': ('SYLT', 'XXX', ''),
+                'synced lyrics in the upper case unknown language with description': ('SYLT', 'XXX', 'bar'),
+            },
+        )
+        def test_lang_desc_delete_written_by_other_software(self, frame_id, lang, desc):
+            self._save_raw_lang_desc_frames(lang_desc_frame(frame_id, lang, desc, 'Foo'))
+            names = self._load_lang_desc_names(frame_id)
+            self.assertEqual(len(names), 1)
+
+            metadata = Metadata()
+            metadata.delete(names[0])
+            save_metadata(self.format_registry, self.filename, metadata)
+            raw_metadata = load_raw(self.filename)
+            self.assertEqual(raw_metadata.tags.getall(frame_id), [], names[0])
+
+        @skipUnlessTestfile
+        @subtest_cases(
+            "frame_id,lang,desc,value",
+            {
+                'comment in the upper case default language': ('COMM', 'ENG', 'bar', 'Foo'),
+                'lyrics in the upper case unknown language': ('USLT', 'XXX', 'bar', 'Foo'),
+                'synced lyrics in the upper case unknown language': (
+                    'SYLT',
+                    'XXX',
+                    'bar',
+                    '[00:00.000]<00:00.000>Foo',
+                ),
+            },
+        )
+        def test_lang_desc_edit_written_by_other_software(self, frame_id, lang, desc, value):
+            self._save_raw_lang_desc_frames(lang_desc_frame(frame_id, lang, desc, 'Old'))
+            names = self._load_lang_desc_names(frame_id)
+            self.assertEqual(len(names), 1)
+
+            metadata = Metadata()
+            metadata[names[0]] = value
+            loaded_metadata = save_and_load_metadata(self.format_registry, self.filename, metadata)
+            self.assertEqual(loaded_metadata.getall(names[0]), [value])
+            raw_metadata = load_raw(self.filename)
+            self.assertEqual(len(raw_metadata.tags.getall(frame_id)), 1)
+
+        @skipUnlessTestfile
+        def test_comment_delete_keeps_other_languages(self):
+            # Only the default language is loaded ignoring case, "SPA" is a tag of its own
+            self._save_raw_lang_desc_frames(
+                lang_desc_frame('COMM', 'spa', '', 'Foo'),
+                lang_desc_frame('COMM', 'SPA', '', 'Bar'),
+                lang_desc_frame('COMM', 'ENG', '', 'Baz'),
+            )
+            self.assertCountEqual(self._load_lang_desc_names('COMM'), ['comment:spa', 'comment:SPA', 'comment'])
+
+            metadata = Metadata()
+            metadata.delete('comment:spa')
+            save_metadata(self.format_registry, self.filename, metadata)
+            raw_metadata = load_raw(self.filename)
+            self.assertCountEqual([frame.lang for frame in raw_metadata.tags.getall('COMM')], ['SPA', 'ENG'])
+
+        @skipUnlessTestfile
+        @subtest_cases(
+            "value",
+            {
+                'edit': ('[00:00.000]<00:00.000>Foo',),
+                'delete': (None,),
+            },
+        )
+        def test_synced_lyrics_keep_unsupported_sylt_type(self, value):
+            # Only type 1 (lyrics) is loaded, a frame of another type in "XXX" is not the tag
+            self._save_raw_lang_desc_frames(
+                lang_desc_frame('SYLT', 'xxx', '', 'Old'),
+                mutagen.id3.SYLT(lang='XXX', desc='', format=2, type=2, text=[('Chord', 0)]),
+            )
+            self.assertEqual(self._load_lang_desc_names('SYLT'), ['syncedlyrics'])
+
+            metadata = Metadata()
+            if value is None:
+                metadata.delete('syncedlyrics')
+            else:
+                metadata['syncedlyrics'] = value
+            save_metadata(self.format_registry, self.filename, metadata)
+            raw_metadata = load_raw(self.filename)
+            expected = [('XXX', 2)] if value is None else [('xxx', 1), ('XXX', 2)]
+            self.assertCountEqual([(frame.lang, frame.type) for frame in raw_metadata.tags.getall('SYLT')], expected)
 
         @skipUnlessTestfile
         def test_id3v23_simple_tags(self):
